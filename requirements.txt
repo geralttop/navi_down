@@ -1,0 +1,6 @@
+aiogram>=3.13
+spotdl>=4.2
+yt-dlp>=2026.3.17
+soundcloud-v2>=1.6.0
+mutagen>=1.47
+pydantic-settings>=2.0

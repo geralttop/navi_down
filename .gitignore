@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/temp/*
+!data/temp/.gitkeep
+data/music/*
+!data/music/.gitkeep
+*.egg-info/
+.pytest_cache/
