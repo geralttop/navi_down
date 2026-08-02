@@ -13,6 +13,7 @@ from bot.handlers.lyrics_backlog import build_backlog_item, offer_lyrics_backlog
 from bot.keyboards.main_menu import main_menu_keyboard
 from bot.keyboards.metadata import delete_confirm_keyboard, metadata_keyboard
 from bot.models import DownloadSession, TrackMetadata
+from bot.services.download_control import download_control
 from bot.services.library import delete_library_track
 from bot.services.library_view import edit_library_page, refresh_library_lists, send_library_page
 from bot.services.session import apply_common_metadata, sessions
@@ -625,6 +626,7 @@ async def cancel_user_operation(message: Message, state: FSMContext) -> None:
             await send_library_page(message, session)
         return
 
+    await download_control.cancel(user_id)
     session = sessions.clear(user_id)
     await state.clear()
 
@@ -662,6 +664,7 @@ async def _cancel_session(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
         return
 
+    await download_control.cancel(user_id)
     session = sessions.clear(user_id)
     await state.clear()
     if session:

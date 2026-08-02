@@ -12,7 +12,9 @@ from bot.handlers.download_flow import (
 )
 from bot.i18n import t
 from bot.keyboards.download import link_conflict_keyboard, save_failed_prompt_keyboard
+from bot.services.download_control import download_control
 from bot.services.session import sessions
+from bot.services.tags import cleanup_temp
 from bot.services.url_parser import parse_url
 
 logger = logging.getLogger(__name__)
@@ -93,8 +95,19 @@ async def download_skip_failed(callback: CallbackQuery, state: FSMContext) -> No
 
     uid = callback.from_user.id
     session = sessions.get(uid)
-    if not session or not session.tracks:
+    if not session:
         await callback.answer(t(uid, "common.session_expired"), show_alert=True)
+        return
+
+    if not session.tracks:
+        await callback.answer()
+        if session.failed_tracks:
+            await callback.message.edit_text(
+                t(uid, "dl.save_failed_prompt", count=len(session.failed_tracks)),
+                reply_markup=save_failed_prompt_keyboard(uid, action="abandon"),
+            )
+        else:
+            await process_skip_failed(callback.message, state, session, callback.message)
         return
 
     if not session.failed_tracks:
@@ -139,3 +152,9 @@ async def download_save_failed(callback: CallbackQuery, state: FSMContext) -> No
         await process_retry_failed(callback.message, state, session, callback.message)
     elif action == "skip":
         await process_skip_failed(callback.message, state, session, callback.message)
+    elif action == "abandon":
+        cleanup_temp(session.temp_dir)
+        sessions.clear(uid)
+        await state.clear()
+        if save_choice != "yes":
+            await callback.message.edit_text(t(uid, "common.operation_cancelled"))
