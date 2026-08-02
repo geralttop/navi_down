@@ -9,6 +9,7 @@ from bot.handlers.metadata import show_metadata_card
 from bot.i18n import plural, t
 from bot.keyboards.download import failed_tracks_keyboard
 from bot.models import DownloadResult, LinkType, ParsedUrl
+from bot.services.download_control import download_control
 from bot.services.downloader import DownloadError, download_tracks, retry_failed_tracks
 from bot.services.failed_tracks_store import failed_tracks_store
 from bot.services.session import build_common_metadata, sessions
@@ -52,6 +53,9 @@ async def _finalize_download(
 ) -> None:
     user_id = message.from_user.id if message.from_user else session.user_id
 
+    if not sessions.is_active(user_id, session.session_id):
+        return
+
     if parsed is not None:
         session.album_mode = (
             parsed.link_type in {LinkType.ALBUM, LinkType.PLAYLIST} or len(session.tracks) > 1
@@ -70,6 +74,7 @@ async def _finalize_download(
     session.status_message_id = status_msg.message_id
     session.failed_tracks = []
     session.parsed_url = None
+    session.downloading = False
 
     count = len(session.tracks)
     await status_msg.edit_text(
@@ -108,7 +113,7 @@ async def _show_failed_tracks_prompt(
 
     await status_msg.edit_text(
         text,
-        reply_markup=failed_tracks_keyboard(user_id, allow_skip=not all_failed),
+        reply_markup=failed_tracks_keyboard(user_id),
     )
 
 
@@ -123,12 +128,17 @@ async def _handle_download_result(
     success_label: str | None,
 ) -> None:
     user_id = message.from_user.id if message.from_user else session.user_id
+    if not sessions.is_active(user_id, session.session_id):
+        cleanup_temp(session.temp_dir)
+        return
+
     expected_total = result.expected_total or len(result.tracks) + len(result.failed)
 
     session.tracks = result.tracks
     session.failed_tracks = result.failed
     session.parsed_url = parsed
     session.expected_track_count = expected_total
+    session.downloading = False
 
     if result.failed:
         failed_titles = [item.title for item in result.failed]
@@ -165,77 +175,106 @@ async def process_download(
         return
 
     user_id = message.from_user.id
-    if status_text is None:
-        status_text = t(user_id, "dl.getting_audio")
 
-    existing = sessions.get(user_id)
-    if existing:
-        cleanup_temp(existing.temp_dir)
-        sessions.clear(user_id)
+    async def _run() -> None:
+        if status_text is None:
+            status = t(user_id, "dl.getting_audio")
+        else:
+            status = status_text
 
-    await state.clear()
+        existing = sessions.get(user_id)
+        if existing:
+            cleanup_temp(existing.temp_dir)
+            sessions.clear(user_id)
 
-    session = sessions.create(user_id, settings.temp_dir)
-    status_msg = await message.answer(status_text)
-    loop = asyncio.get_running_loop()
+        await state.clear()
 
-    async def _update_progress(text: str) -> None:
+        session = sessions.create(user_id, settings.temp_dir)
+        session.downloading = True
+        status_msg = await message.answer(status)
+        loop = asyncio.get_running_loop()
+
+        async def _update_progress(text: str) -> None:
+            if not sessions.is_active(user_id, session.session_id):
+                return
+            try:
+                await status_msg.edit_text(text)
+            except Exception:
+                logger.debug("Failed to update progress message", exc_info=True)
+
+        def progress_callback(current: int, total: int, title: str) -> None:
+            asyncio.run_coroutine_threadsafe(
+                _update_progress(
+                    t(user_id, "dl.downloading", current=current, total=total, title=title)
+                ),
+                loop,
+            )
+
         try:
-            await status_msg.edit_text(text)
+            if tracks_loader is not None:
+                tracks = await tracks_loader(session.temp_dir, progress_callback)
+                result = DownloadResult(
+                    tracks=tracks,
+                    failed=[],
+                    expected_total=len(tracks),
+                )
+            elif parsed is not None:
+                result = await download_tracks(
+                    parsed,
+                    session.temp_dir,
+                    progress_callback=progress_callback,
+                )
+            else:
+                raise DownloadError("No download source")
+        except asyncio.CancelledError:
+            if sessions.is_active(user_id, session.session_id):
+                cleanup_temp(session.temp_dir)
+                sessions.clear(user_id)
+            raise
+        except DownloadError as exc:
+            if not sessions.is_active(user_id, session.session_id):
+                cleanup_temp(session.temp_dir)
+                return
+            cleanup_temp(session.temp_dir)
+            sessions.clear(user_id)
+            session.downloading = False
+            await status_msg.edit_text(t(user_id, "dl.download_error", error=exc))
+            return
         except Exception:
-            logger.debug("Failed to update progress message", exc_info=True)
+            logger.exception("Unexpected download error")
+            if not sessions.is_active(user_id, session.session_id):
+                cleanup_temp(session.temp_dir)
+                return
+            cleanup_temp(session.temp_dir)
+            sessions.clear(user_id)
+            session.downloading = False
+            await status_msg.edit_text(t(user_id, "dl.unexpected_error"))
+            return
 
-    def progress_callback(current: int, total: int, title: str) -> None:
-        asyncio.run_coroutine_threadsafe(
-            _update_progress(
-                t(user_id, "dl.downloading", current=current, total=total, title=title)
-            ),
-            loop,
+        if not sessions.is_active(user_id, session.session_id):
+            cleanup_temp(session.temp_dir)
+            return
+
+        if not result.tracks and not result.failed:
+            cleanup_temp(session.temp_dir)
+            sessions.clear(user_id)
+            await status_msg.edit_text(t(user_id, "dl.download_failed"))
+            return
+
+        await _handle_download_result(
+            message,
+            state,
+            session,
+            status_msg,
+            result,
+            parsed=parsed,
+            success_label=success_label,
         )
 
     try:
-        if tracks_loader is not None:
-            tracks = await tracks_loader(session.temp_dir, progress_callback)
-            result = DownloadResult(
-                tracks=tracks,
-                failed=[],
-                expected_total=len(tracks),
-            )
-        elif parsed is not None:
-            result = await download_tracks(
-                parsed,
-                session.temp_dir,
-                progress_callback=progress_callback,
-            )
-        else:
-            raise DownloadError("No download source")
-    except DownloadError as exc:
-        cleanup_temp(session.temp_dir)
-        sessions.clear(user_id)
-        await status_msg.edit_text(t(user_id, "dl.download_error", error=exc))
-        return
-    except Exception:
-        logger.exception("Unexpected download error")
-        cleanup_temp(session.temp_dir)
-        sessions.clear(user_id)
-        await status_msg.edit_text(t(user_id, "dl.unexpected_error"))
-        return
-
-    if not result.tracks and not result.failed:
-        cleanup_temp(session.temp_dir)
-        sessions.clear(user_id)
-        await status_msg.edit_text(t(user_id, "dl.download_failed"))
-        return
-
-    await _handle_download_result(
-        message,
-        state,
-        session,
-        status_msg,
-        result,
-        parsed=parsed,
-        success_label=success_label,
-    )
+        await download_control.run_exclusive(user_id, _run)
+    except asyncio.CancelledError:
+        pass
 
 
 async def process_retry_failed(
@@ -248,9 +287,15 @@ async def process_retry_failed(
         return
 
     user_id = message.from_user.id
+    if not sessions.is_active(user_id, session.session_id):
+        return
+
+    session.downloading = True
     loop = asyncio.get_running_loop()
 
     async def _update_progress(text: str) -> None:
+        if not sessions.is_active(user_id, session.session_id):
+            return
         try:
             await status_msg.edit_text(text)
         except Exception:
@@ -272,21 +317,31 @@ async def process_retry_failed(
             progress_callback=progress_callback,
         )
     except DownloadError as exc:
+        session.downloading = False
+        if not sessions.is_active(user_id, session.session_id):
+            return
         await status_msg.edit_text(
             t(user_id, "dl.download_error", error=exc),
-            reply_markup=failed_tracks_keyboard(user_id, allow_skip=bool(session.tracks)),
+            reply_markup=failed_tracks_keyboard(user_id),
         )
         return
     except Exception:
         logger.exception("Unexpected retry error")
+        session.downloading = False
+        if not sessions.is_active(user_id, session.session_id):
+            return
         await status_msg.edit_text(
             t(user_id, "dl.unexpected_error"),
-            reply_markup=failed_tracks_keyboard(user_id, allow_skip=bool(session.tracks)),
+            reply_markup=failed_tracks_keyboard(user_id),
         )
+        return
+
+    if not sessions.is_active(user_id, session.session_id):
         return
 
     _merge_tracks(session, result.tracks)
     session.failed_tracks = result.failed
+    session.downloading = False
 
     if result.failed:
         failed_titles = [item.title for item in result.failed]
@@ -316,7 +371,15 @@ async def process_skip_failed(
     session,
     status_msg,
 ) -> None:
+    user_id = message.from_user.id if message.from_user else session.user_id
+    if not sessions.is_active(user_id, session.session_id):
+        return
+
     if not session.tracks:
+        cleanup_temp(session.temp_dir)
+        sessions.clear(user_id)
+        await state.clear()
+        await status_msg.edit_text(t(user_id, "common.operation_cancelled"))
         return
 
     await _finalize_download(

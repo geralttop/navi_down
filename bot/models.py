@@ -85,3 +85,4 @@ class DownloadSession:
     failed_tracks: list[FailedTrack] = field(default_factory=list)
     parsed_url: ParsedUrl | None = None
     expected_track_count: int = 0
+    downloading: bool = False

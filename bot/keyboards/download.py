@@ -20,25 +20,23 @@ def link_conflict_keyboard(user_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def failed_tracks_keyboard(user_id: int, *, allow_skip: bool) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=t(user_id, "dl.retry_failed"),
-                callback_data="dl:retry_failed",
-            ),
-        ],
-    ]
-    if allow_skip:
-        rows.append(
+def failed_tracks_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=t(user_id, "dl.retry_failed"),
+                    callback_data="dl:retry_failed",
+                ),
+            ],
             [
                 InlineKeyboardButton(
                     text=t(user_id, "dl.skip_failed"),
                     callback_data="dl:skip_failed",
                 ),
             ],
-        )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+        ],
+    )
 
 
 def save_failed_prompt_keyboard(user_id: int, *, action: str) -> InlineKeyboardMarkup:

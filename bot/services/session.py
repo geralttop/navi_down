@@ -25,6 +25,10 @@ class SessionStore:
   def clear(self, user_id: int) -> DownloadSession | None:
     return self._sessions.pop(user_id, None)
 
+  def is_active(self, user_id: int, session_id: str) -> bool:
+    session = self._sessions.get(user_id)
+    return session is not None and session.session_id == session_id
+
 
 sessions = SessionStore()
 
